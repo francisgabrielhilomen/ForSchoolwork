@@ -1,0 +1,66 @@
+// API layer: serves the UI and bridges HTTP <-> COBOL executable.
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const { spawn } = require('child_process');
+
+const PORT = process.env.PORT || 3000;
+const BIN = path.join(__dirname, 'cobol', 'shop');
+
+function runCobol(command, input = '') {
+  return new Promise((resolve, reject) => {
+    const p = spawn(BIN, [command]);
+    let out = '', err = '';
+    p.stdout.on('data', d => (out += d));
+    p.stderr.on('data', d => (err += d));
+    p.on('error', () => reject(new Error('COBOL program not built. Run: npm run build')));
+    p.on('close', code => (code === 0 ? resolve(out) : reject(new Error(err || 'COBOL failed'))));
+    p.stdin.end(input);
+  });
+}
+
+const rows = out => out.split('\n').filter(Boolean).map(l => l.split('|'));
+
+async function getCatalog() {
+  return rows(await runCobol('CATALOG')).map(([, id, name, price, stock]) =>
+    ({ id, name, price: Number(price), stock: Number(stock) }));
+}
+
+async function priceOrder(items) {
+  const input = items
+    .filter(i => /^S\d{3}$/.test(i.id))
+    .map(i => `${i.id} ${String(Math.max(0, Math.min(999, parseInt(i.qty) || 0))).padStart(3, '0')}`)
+    .join('\n') + '\n';
+  const r = rows(await runCobol('ORDER', input));
+  const lines = r.filter(x => x[0] === 'LINE').map(([, id, name, qty, unit, total, status]) =>
+    ({ id, name, qty: +qty, unit: +unit, total: +total, status }));
+  const s = r.find(x => x[0] === 'SUMMARY');
+  return {
+    lines,
+    summary: {
+      subtotal: +s[1], discountPct: +s[2], discount: +s[3], net: +s[4],
+      vat: +s[5], shipping: +s[6], total: +s[7], status: s[8]
+    }
+  };
+}
+
+const TYPES = { '.html': 'text/html', '.css': 'text/css', '.js': 'text/javascript' };
+
+http.createServer(async (req, res) => {
+  const json = (code, obj) => { res.writeHead(code, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(obj)); };
+  try {
+    if (req.method === 'GET' && req.url === '/api/catalog') return json(200, await getCatalog());
+    if (req.method === 'POST' && req.url === '/api/order') {
+      let body = '';
+      for await (const c of req) body += c;
+      const { items } = JSON.parse(body || '{}');
+      return json(200, await priceOrder(Array.isArray(items) ? items : []));
+    }
+    const file = req.url === '/' ? '/index.html' : req.url.split('?')[0];
+    const root = path.join(__dirname, req.url === '/' ? '' : 'public');
+    const full = path.resolve(root, `.${path.normalize(file)}`);
+    if (!full.startsWith(root + path.sep) || !fs.existsSync(full)) { res.writeHead(404); return res.end('Not found'); }
+    res.writeHead(200, { 'Content-Type': TYPES[path.extname(full)] || 'application/octet-stream' });
+    fs.createReadStream(full).pipe(res);
+  } catch (e) { json(500, { error: e.message }); }
+}).listen(PORT, () => console.log(`Sole COBOL running on http://localhost:${PORT}`));
